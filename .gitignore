@@ -1,0 +1,26 @@
+# 打包产物
+dist/
+build/
+*.exe
+
+# PyInstaller 生成的施工图
+*.spec
+
+# 运行时生成的配置（含本机绝对路径，不该提交）
+.py_packer_config.json
+.py_packer_config.json.bak
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+
+# 编辑器
+.vscode/
+.idea/
+*.bak_*
+
+# 系统
+desktop.ini

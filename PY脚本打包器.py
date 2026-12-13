@@ -335,6 +335,25 @@ def python_info(exe):
     }
 
 
+def _windows_drives():
+    """枚举本机所有存在的盘符（C:\\、D:\\ …）。
+
+    Python 可能装在任意盘，不能只扫 C 盘。
+    """
+    if os.name != 'nt':
+        return []
+    out = []
+    try:
+        import ctypes
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        for i in range(26):
+            if mask & (1 << i):
+                out.append(chr(ord('A') + i) + ':\\')
+    except Exception:
+        out = ['C:\\']
+    return out
+
+
 def candidate_pythons():
     """把本机上能找到的 python.exe 全捞出来(不扫全盘, 只扫常规位置)"""
     cands = []
@@ -403,11 +422,17 @@ def candidate_pythons():
         os.path.join(home, 'miniconda3', 'python.exe'),
         os.path.join(home, 'AppData', 'Local', 'anaconda3', 'python.exe'),
         os.path.join(home, 'AppData', 'Local', 'miniconda3', 'python.exe'),
-        r'C:\Python*\python.exe',
-        r'C:\Program Files\Python*\python.exe',
-        r'C:\Program Files (x86)\Python*\python.exe',
-        os.path.join(local, 'Programs', 'Python', '*', 'python.exe'),
     ]
+    # Windows 上「装在非默认目录」的 Python 很常见（D:\Python311、D:\dev\Python312…）。
+    # 以前只 glob 了 C:\Python* 和 C:\Program Files\Python*，装在别的盘就扫不到，
+    # 用户会以为「本机没装 Python」。这里按本机所有真实盘符各扫一遍。
+    for drive in _windows_drives():
+        patterns += [
+            os.path.join(drive, 'Python*', 'python.exe'),
+            os.path.join(drive, 'Program Files', 'Python*', 'python.exe'),
+            os.path.join(drive, 'Program Files (x86)', 'Python*', 'python.exe'),
+            os.path.join(drive, 'Programs', 'Python', 'Python*', 'python.exe'),
+        ]
     import glob as _g
     for pat in patterns:
         try:
@@ -500,7 +525,14 @@ def _dotted(node):
 
 
 DYNAMIC_IMPORTERS = {'__import__', 'importlib.import_module', 'import_module',
-                     'importlib.__import__', 'imp.load_module'}
+                     'importlib.__import__', 'imp.load_module',
+                     # 下面这几个是「探针式」可用性检查，README 和界面帮助里都
+                     # 承诺能识别，但以前集合里没有，用户写 find_spec("cv2")
+                     # 会被完全忽略 → 以为覆盖了，实际漏依赖，打出的 exe 换机
+                     # 就 ModuleNotFoundError。这里补齐。
+                     'importlib.util.find_spec', 'util.find_spec',
+                     'importlib.util.find_loader', 'util.find_loader',
+                     'pkgutil.find_loader', 'pkgutil.get_loader'}
 
 
 def analyze_imports(paths):
@@ -1975,10 +2007,36 @@ class PackerApp:
             except Exception as exc:
                 bad.append(f'{key} ({exc})')
 
-        put(self.entry_script, 'entry_script', '', as_text)
-        put(self.project_dir, 'project_dir', '', as_text)
+        # 配置里存的是「上次那台机器」的绝对路径，换台电脑/挪个目录后必然失效。
+        # 这些路径字段如果在盘上已经不存在，直接当空处理，不要回填到界面里
+        # （回填了用户会以为已经选好，一点打包才发现路径是死的）。
+        # 非绝对路径按 CONFIG_PATH 所在目录解析，方便把整个工具目录拷走直接用。
+        def _resolve(p):
+            if not p or os.path.isabs(p):
+                return p
+            return os.path.join(os.path.dirname(CONFIG_PATH), p)
+
+        def put_path(var, key):
+            put(var, key, '', as_text)
+            val = var.get().strip()
+            if not val:
+                return
+            real = _resolve(val)
+            if os.path.exists(real):
+                # 相对路径保留原样存回去，绝对路径也保留原样
+                return
+            var.set('')
+            bad.append(f'{key} (路径已不存在，已清空)')
+
+        put_path(self.entry_script, 'entry_script')
+        put_path(self.project_dir, 'project_dir')
         try:
-            self.python_exe.set(cfg.get('python_exe') or sys.executable)
+            exe = (cfg.get('python_exe') or '').strip()
+            # python_exe 存空了表示「用当前解释器」，这是合法状态，不能当坏值
+            if exe and not os.path.isfile(_resolve(exe)):
+                bad.append('python_exe (路径已不存在，已改用当前解释器)')
+                exe = ''
+            self.python_exe.set(exe or sys.executable)
         except Exception as exc:
             bad.append(f'python_exe ({exc})')
 
@@ -2006,14 +2064,16 @@ class PackerApp:
             self.uac_uiaccess_var.set(False)
         except Exception:
             pass
-        put(self.icon_var, 'icon', '', as_text)
-        put(self.version_file_var, 'version_file', '', as_text)
-        put(self.splash_var, 'splash', '', as_text)
+        put_path(self.icon_var, 'icon')
+        put_path(self.version_file_var, 'version_file')
+        put_path(self.splash_var, 'splash')
         put(self.name_var, 'name', '', as_text)
-        put(self.output_dir_var, 'output_dir', '', as_text)
+        put_path(self.output_dir_var, 'output_dir')
         put(self.clean_var, 'clean', True, as_bool)
         put(self.debug_var, 'debug', '', as_text)
-        put(self.upx_dir_var, 'upx_dir', '', as_text)
+        put_path(self.upx_dir_var, 'upx_dir')
+        # workpath / runtime_tmpdir 是「打包时才创建」的目录，现在不存在是正常的，
+        # 不做存在性检查，否则会把用户故意指定的空目录清掉
         put(self.workpath_var, 'workpath', '', as_text)
         put(self.runtime_tmpdir_var, 'runtime_tmpdir', '', as_text)
         put(self.exclude_var, 'exclude', '', as_text)
@@ -2035,6 +2095,11 @@ class PackerApp:
                 raw_data = []          # 配置被改坏成字符串时别逐字符拆开
             for f in raw_data:
                 if f and isinstance(f, str):
+                    # 数据文件同理：路径在盘上已经没了就别往列表里塞，
+                    # 否则打包时才报「找不到 xxx」，用户还得一条条删
+                    if not os.path.exists(_resolve(f)):
+                        bad.append(f'data_files ({f} 不存在，已跳过)')
+                        continue
                     self.data_files.append(f)
                     self.data_listbox.insert(END, f)
         except Exception as exc:

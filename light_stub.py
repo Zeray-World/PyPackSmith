@@ -45,6 +45,90 @@ NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 SUFFIX = '-需PY'
 TAG = '轻量启动器'
 
+# 随 exe 注入到解压目录的 sitecustomize.py：
+# 脚本实际跑在 %LOCALAPPDATA%\<名字>_lite\<hash>\ 缓存目录里，
+# Path(__file__).parent 指的是缓存目录而不是 exe 所在的根目录，
+# 所以用户放在 exe 旁边的 tokenizer.json / config.json 这类文件脚本找不到，
+# import 同目录模块也一样（Python 的导入系统只认 sys.path，根目录不在其中）。
+# 这个垫片做的事：把根目录追加到 sys.path 末尾（import 兜底），并在打开
+# 文件时回根目录找（只读回退，本地有的优先用本地，写文件行为完全不变）。
+SITECUST_SOURCE = '''# -*- coding: utf-8 -*-
+# 由 PY脚本打包器（模式5 轻量启动器）自动注入，请勿手动修改。
+# 作用：脚本运行在解压缓存目录里，import 找不到模块、打开文件找不到时，
+#       自动回退到 exe 所在的根目录。缓存目录里有的优先用本地的。
+import os
+import sys
+import builtins
+import pathlib
+
+_root = os.environ.get('PYPACKER_ROOT') or ''
+
+if _root and os.path.isdir(_root):
+    _root = os.path.normpath(_root)
+    _exists = os.path.exists
+    # 本垫片就在缓存目录里：用它自己的 __file__ 定位缓存目录。
+    # v1.1.2 关键修复：pathlib 回退只对「缓存目录内 / 裸相对」的拼接生效。
+    # 以前对所有 / 拼接都回退 —— 用户脚本里 Path(env)/'a'/'b' 这种基于
+    # 环境变量的绝对路径一旦拼出"不存在"的子路径，就会被静默改写成
+    # 根目录里的同名路径，迁移/清理类代码随后会把根目录里的真实数据
+    # 当成旧残留删掉（ZerayUI 背景丢失事故，2026-12-13 实测抓包）。
+    _cache_dir = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+
+    # import 回退：把根目录追加到 sys.path 末尾。放最后是为了不喧宾夺主：
+    # 内置库、缓存目录里嵌入的模块、pip 装的库都排在它前面，只有它们
+    # 都没有时才会从根目录导入。
+    if _root not in sys.path:
+        sys.path.append(_root)
+
+    # pathlib 回退：覆盖 Path(__file__).parent / 'xxx.json' 这类写法
+    if hasattr(pathlib.PurePath, '__truediv__'):
+        _orig_div = pathlib.PurePath.__truediv__
+
+        def _div(self, key):
+            joined = _orig_div(self, key)
+            try:
+                if _exists(joined):
+                    return joined
+                k = str(key)
+                if not k or os.path.isabs(k) or k.startswith('..'):
+                    return joined
+                # 只帮「脚本自己」找文件：拼接结果必须在缓存目录内，
+                # 或者本来就是裸相对路径。其它绝对路径（用户基于环境
+                # 变量/外部目录拼出来的）一律不回退 —— 改写它们等于
+                # 偷换用户代码的语义。
+                j = os.path.normcase(str(joined))
+                if os.path.isabs(j) and not j.startswith(_cache_dir + os.sep):
+                    return joined
+                cand = os.path.join(_root, k)
+                if _exists(cand):
+                    return joined.__class__(cand)
+            except Exception:
+                pass
+            return joined
+
+        pathlib.PurePath.__truediv__ = _div
+
+    # open() 回退：相对路径 + 本地没有 + 根目录有 + 只读模式
+    _orig_open = builtins.open
+
+    def _open(file, *args, **kwargs):
+        try:
+            if isinstance(file, str):
+                p = file
+                if (p and not os.path.isabs(p) and not p.startswith('..')
+                        and not _exists(p)):
+                    mode = args[0] if args else kwargs.get('mode', 'r')
+                    if isinstance(mode, str) and not set(mode) & set('wax+'):
+                        cand = os.path.join(_root, p)
+                        if _exists(cand):
+                            return _orig_open(cand, *args, **kwargs)
+        except Exception:
+            pass
+        return _orig_open(file, *args, **kwargs)
+
+    builtins.open = _open
+'''
+
 # ══════════════════════════════════════════════════════════════
 #  编译器定位
 # ══════════════════════════════════════════════════════════════
@@ -150,6 +234,8 @@ internal static class LightLauncher
     private const string CACHE_KEY   = "__CACHE_KEY__";
     private const string SCRIPT_RES  = "__SCRIPT_RES__";
     private const string SCRIPT_NAME = "__SCRIPT_NAME__";
+    // 运行时注入的查找垫片：让脚本能在 exe 根目录里找数据文件
+    private const string SITECUST_RES = "sitecustres";
     private const string BUILD_PY    = "__BUILD_PY__";
     private const string HINT_MODS   = "__HINT_MODS__";
     private const bool   WANT_CONSOLE = __WANT_CONSOLE__;
@@ -188,6 +274,9 @@ internal static class LightLauncher
             ExtractToString(DATA_RES[i], Path.Combine(work, rel), rel);
         }
 
+        // 运行时注入的小垫片：让脚本能在 exe 根目录里找数据文件 / import 模块
+        bool hasShim = ExtractToString(SITECUST_RES, Path.Combine(work, "sitecustomize.py"), "sitecustomize");
+
         string python = FindPython();
         if (python == null)
         {
@@ -201,6 +290,20 @@ internal static class LightLauncher
         }
 
         string interpreter = PickInterpreter(python, WANT_CONSOLE);
+
+        // 版本检查：只判断「是不是 Python 3」。
+        // 以前完全没有这一步，目标机只有 Python 2 时会一路跑到脚本里才报语法错，
+        // 用户看到的是自己脚本的 Traceback，根本猜不到是解释器版本问题。
+        string ver = RunVersion(interpreter);
+        if (ver != null && ver.Length > 0 && !ver.StartsWith("3."))
+        {
+            Show("这台电脑上的 Python 版本太旧（找到的是 " + ver + "）。\n\n"
+               + "「" + APP_NAME + "」需要 Python 3 才能运行。\n\n"
+               + "怎么解决：装一个 Python 3（安装时勾选 Add Python to PATH），\n"
+               + "装好后再双击本程序即可。\n\n"
+               + "找到的解释器：" + interpreter, true);
+            return 3;
+        }
         StringBuilder cmdline = new StringBuilder();
         cmdline.Append(Quote(Path.Combine(work, SCRIPT_NAME)));
         for (int i = 0; i < args.Length; i++)
@@ -215,10 +318,34 @@ internal static class LightLauncher
         // 全都看不见，只留一个一闪而过的黑窗。控制台模式必须让它继承父控制台。
         psi.CreateNoWindow = !WANT_CONSOLE;
         psi.WorkingDirectory = work;
+        // 注意：不能用 psi.EnvironmentVariables —— 当前环境里若同时存在
+        // HTTPS_PROXY / https_proxy 这种只差大小写的键，StringDictionary
+        // 填充时直接抛 InvalidOperationException，后面的设置全被 catch 吞掉，
+        // 一个环境变量都传不到 Python。
+        // 改成设在本进程环境里：不碰 EnvironmentVariables 时 CreateProcess
+        // 走 lpEnvironment=NULL，子进程完整继承父进程环境。
         try
         {
-            psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
-            psi.EnvironmentVariables["PYTHONUTF8"] = "1";
+            Environment.SetEnvironmentVariable("PYTHONIOENCODING", "utf-8");
+            Environment.SetEnvironmentVariable("PYTHONUTF8", "1");
+            // exe 所在的根目录：脚本在缓存目录里找不到文件时，垫片回这里找
+            string rootDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            if (String.IsNullOrEmpty(rootDir)) rootDir = AppDomain.CurrentDomain.BaseDirectory;
+            Environment.SetEnvironmentVariable("PYPACKER_ROOT",
+                rootDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            // sitecustomize 的自动导入发生在「脚本目录进 sys.path」之前，
+            // 必须把缓存目录放进 PYTHONPATH 垫片才会在启动时被导入。
+            // 放在最前面：垫片先于宿主机环境里可能存在的同名文件。
+            // 只有垫片真的嵌进去了才设 PYTHONPATH：否则入口脚本若恰好叫
+            // sitecustomize.py，会在启动时被 site 当垫片导入一遍、又作为
+            // 主脚本跑一遍，整份脚本执行两次。
+            if (hasShim)
+            {
+                string oldPyPath = Environment.GetEnvironmentVariable("PYTHONPATH");
+                Environment.SetEnvironmentVariable("PYTHONPATH", String.IsNullOrEmpty(oldPyPath)
+                    ? work
+                    : work + Path.PathSeparator + oldPyPath);
+            }
         }
         catch (Exception) { }
 
@@ -227,6 +354,10 @@ internal static class LightLauncher
         {
             psi.RedirectStandardError = true;
             psi.RedirectStandardOutput = true;
+            // Python 侧被我们固定成 UTF-8 输出，捕获必须同样按 UTF-8 解，
+            // 否则中文模块名 / 中文报错在弹窗里全是乱码
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
         }
 
         Process p = new Process();
@@ -458,29 +589,72 @@ internal static class LightLauncher
             local == null ? null : Path.Combine(local, "Programs"),
             pf,
             pf86,
-            "C:\\"
         };
 
         for (int b = 0; b < bases.Length; b++)
         {
-            if (String.IsNullOrEmpty(bases[b])) continue;
-            try
-            {
-                if (!Directory.Exists(bases[b])) continue;
-                string[] dirs = Directory.GetDirectories(bases[b], "Python*");
-                for (int i = 0; i < dirs.Length; i++)
-                {
-                    string cand = Path.Combine(dirs[i], "python.exe");
-                    if (File.Exists(cand)) return cand;
-                }
-            }
-            catch (Exception) { }
+            string found = ScanBase(bases[b]);
+            if (found != null) return found;
         }
+
+        // 兜底：按本机所有盘符各扫一遍根目录。
+        // 原来这里只写了 "C:\\"，Python 装在 D 盘的用户永远找不到解释器。
+        try
+        {
+            foreach (string drive in Directory.GetLogicalDrives())
+            {
+                string found = ScanBase(drive);
+                if (found != null) return found;
+            }
+        }
+        catch (Exception) { }
         return null;
     }
 
-    private static string PickInterpreter(string pythonExe, bool console)
+    private static string ScanBase(string b)
     {
+        if (String.IsNullOrEmpty(b)) return null;
+        try
+        {
+            if (!Directory.Exists(b)) return null;
+            string[] dirs = Directory.GetDirectories(b, "Python*");
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                string cand = Path.Combine(dirs[i], "python.exe");
+                if (File.Exists(cand)) return cand;
+            }
+        }
+        catch (Exception) { }
+        return null;
+    }
+
+    /// <summary>
+    /// 问解释器要版本号，返回形如 "3.12.9"；问不出来返回 null。
+    /// 只用于判断「是不是 Python 3」，不参与别的逻辑，失败一律放行。
+    /// </summary>
+    private static string RunVersion(string exe)
+    {
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(exe, "-c \"import sys;print('%d.%d.%d'%sys.version_info[:3])\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;          // 别弹出黑框
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            using (Process p = Process.Start(psi))
+            {
+                string outp = p.StandardOutput.ReadToEnd();
+                p.StandardError.ReadToEnd();
+                p.WaitForExit(5000);
+                outp = outp.Trim();
+                if (outp.Length > 0) return outp;
+            }
+        }
+        catch (Exception) { }
+        return null;
+    }
+
+    private static string PickInterpreter(string pythonExe, bool console)    {
         if (!console)
         {
             try
@@ -526,8 +700,23 @@ internal static class LightLauncher
                 if (end > 0) rest = rest.Substring(0, end);
                 if (rest.Length > 0 && rest.Length < 80)
                 {
-                    sb.Append("\n\n缺少 Python 库：" + rest);
-                    sb.Append("\n在目标电脑上执行：pip install " + rest);
+                    // 名字里带中文 → 八成是用户自己写的本地 .py 模块，
+                    // pip 装不到它，提示要往"重新打包时带上"的方向给
+                    bool ascii = true;
+                    for (int c = 0; c < rest.Length; c++)
+                        if (rest[c] > 127) { ascii = false; break; }
+                    if (ascii)
+                    {
+                        sb.Append("\n\n缺少 Python 库：" + rest);
+                        sb.Append("\n在目标电脑上执行：pip install " + rest);
+                    }
+                    else
+                    {
+                        sb.Append("\n\n缺少本地模块：" + rest);
+                        sb.Append("\n它是你自己写的 .py 文件，pip 装不到。");
+                        sb.Append("\n重新打包，弹出「还引用了本地模块」时选「是」；");
+                        sb.Append("\n或把它用「数据文件」加进去再打包。");
+                    }
                 }
             }
         }
@@ -769,8 +958,13 @@ def build(entry_py, out_dir, name, icon=None, console=False, uac_admin=False,
         with open(script_tmp, 'wb') as f:
             f.write(script_bytes)
 
+        # 查找垫片（sitecustomize.py）也编进 exe，运行时解到脚本旁边
+        sitecust_tmp = os.path.join(workdir, 'sitecustomize_src.py')
+        with open(sitecust_tmp, 'wb') as f:
+            f.write(SITECUST_SOURCE.encode('utf-8'))
+
         data_rows = _collect_data(data_files or [], workdir, log,
-                                  reserved=(script_name,))
+                                  reserved=(script_name, 'sitecustomize.py'))
 
         # 内容指纹 → 目标机的缓存目录，换了脚本就换目录，不会用到旧的
         digest = hashlib.sha256(script_bytes)
@@ -830,6 +1024,10 @@ def build(entry_py, out_dir, name, icon=None, console=False, uac_admin=False,
                '/r:System.dll',
                '/win32manifest:' + manifest_path,
                '/resource:' + script_tmp + ',scriptres']
+        # 入口脚本自己就叫 sitecustomize.py 时不能嵌垫片：解包时同名会
+        # 把入口脚本覆盖掉，程序变成静默空跑。垫片资源缺失时 C# 侧只跳过。
+        if script_name.lower() != 'sitecustomize.py':
+            cmd.append('/resource:' + sitecust_tmp + ',sitecustres')
         if icon:
             cmd.append('/win32icon:' + os.path.abspath(icon))
         for res, _ in data_rows:
