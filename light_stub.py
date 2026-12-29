@@ -1047,13 +1047,22 @@ def build(entry_py, out_dir, name, icon=None, console=False, uac_admin=False,
             return None, 'C# 编译失败（返回码 %s）\n%s' % (
                 code, (output or '没有输出').strip()[:1500])
 
-        # ── 落地 ──
-        if os.path.exists(final_exe):
+        # ── 落地：先完整写到输出目录的临时文件，再原子替换；失败不动旧版 ──
+        fd, staged_exe = tempfile.mkstemp(
+            prefix='.' + name + '.', suffix='.tmp', dir=out_dir)
+        os.close(fd)
+        try:
+            shutil.copy2(out_tmp, staged_exe)
             try:
-                os.remove(final_exe)
-            except OSError:
+                os.replace(staged_exe, final_exe)
+            except PermissionError:
                 return None, f'旧的 exe 正在运行，先关掉它再打包: {final_exe}'
-        shutil.copy2(out_tmp, final_exe)
+        finally:
+            if os.path.exists(staged_exe):
+                try:
+                    os.remove(staged_exe)
+                except OSError:
+                    pass
 
         size = os.path.getsize(final_exe)
         log(f'[轻量] 完成: {final_exe}  ({size / 1024:.1f} KB)')

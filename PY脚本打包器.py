@@ -934,81 +934,153 @@ def output_target(distpath, name, onefile):
     return os.path.join(distpath, name, name + '.exe')
 
 
-def locate_product(distpath, name, onefile, since=0):
+def _product_signature(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _snapshot_products(distpath):
+    """记录打包前已有 exe 的 (mtime_ns, size)，避免把旧文件当本次产物。"""
+    snap = {}
+    if not distpath or not os.path.isdir(distpath):
+        return snap
+    try:
+        for entry in os.listdir(distpath):
+            full = os.path.join(distpath, entry)
+            candidates = []
+            if os.path.isfile(full) and entry.lower().endswith('.exe'):
+                candidates.append(full)
+            elif os.path.isdir(full):
+                candidates.append(os.path.join(full, entry + '.exe'))
+            for cand in candidates:
+                sig = _product_signature(cand)
+                if sig is not None:
+                    snap[os.path.normcase(cand)] = sig
+    except OSError:
+        pass
+    return snap
+
+
+def _dir_entries(path):
+    try:
+        return set(os.listdir(path))
+    except OSError:
+        return set()
+
+
+def locate_product(distpath, name, onefile, since=0, before=None):
     """
     找打包产物。.spec 模式下列表里的名字可能跟界面填的不一样,
     所以最后兜一层: 输出目录里最新的那个 exe / 文件夹。
 
-    since: 本次构建开始的 unix 时间。兜底时只认「这次新写出来的文件」,
-    否则会把别的项目/上一次的 exe 当成本次产物, 然后谎报成功。
+    since: 本次构建开始的 unix 时间；before: 构建前产物快照。精确匹配和
+    兜底都只认本次新建或内容有变化的文件，绝不拿旧程序冒充成功。
     """
     if not distpath or not os.path.isdir(distpath):
         return None
 
+    floor = (since - 2) if since else 0
+
+    def _fresh(path):
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            if since and os.path.getmtime(path) < floor:
+                return False
+        except OSError:
+            return False
+        if before is not None:
+            sig = _product_signature(path)
+            if sig is None or before.get(os.path.normcase(path)) == sig:
+                return False
+        return True
+
     exact = output_target(distpath, name, onefile)
-    if os.path.exists(exact):
+    if _fresh(exact):
         return exact
 
     for cand in (os.path.join(distpath, name + '.exe'),
                  os.path.join(distpath, name, name + '.exe')):
-        if os.path.isfile(cand):
+        if _fresh(cand):
             return cand
 
-    floor = (since - 2) if since else 0
     newest, newest_ts = None, -1
     try:
         for entry in os.listdir(distpath):
             full = os.path.join(distpath, entry)
             if os.path.isfile(full) and entry.lower().endswith('.exe'):
                 ts = os.path.getmtime(full)
-                if ts >= floor and ts > newest_ts:
+                if _fresh(full) and ts > newest_ts:
                     newest, newest_ts = full, ts
             elif os.path.isdir(full):
                 inner = os.path.join(full, entry + '.exe')
                 if os.path.isfile(inner):
                     ts = os.path.getmtime(inner)
-                    if ts >= floor and ts > newest_ts:
+                    if _fresh(inner) and ts > newest_ts:
                         newest, newest_ts = inner, ts
     except OSError:
         pass
     return newest
 
 
-def cleanup_temp(workpath, log, owned=True, product_name=''):
+def cleanup_temp(workpath, log, owned=True, product_name='',
+                 before_entries=None, protected=()):
     """清理构建临时目录。
 
     owned=False 表示这个目录是用户自己在「高级 → 临时构建目录」里指定的，
-    里面可能有别的东西 —— 绝不能整个删掉，只收拾本次构建生成的那几项。
+    里面可能有别的东西 —— 绝不整体删除，也绝不碰构建前就有的条目或输入文件。
     """
     if not workpath or not os.path.isdir(workpath):
         return
 
-    if not owned:
-        removed = []
-        if product_name:
-            for cand in (os.path.join(workpath, product_name),
-                         os.path.join(workpath, product_name + '.spec')):
-                try:
-                    if os.path.isdir(cand):
-                        shutil.rmtree(cand, ignore_errors=True)
-                        removed.append(cand)
-                    elif os.path.isfile(cand):
-                        os.remove(cand)
-                        removed.append(cand)
-                except OSError:
-                    pass
-        if removed:
-            log('[清理] 已删除本次构建的中间文件: '
-                + ', '.join(os.path.basename(p) for p in removed))
-        else:
-            log(f'[清理] 保留你指定的构建目录: {workpath}')
+    wp_abs = os.path.normcase(os.path.abspath(workpath))
+    protected_abs = {os.path.normcase(os.path.abspath(p))
+                     for p in protected if p}
+    # 输入文件在目录内时绝不能把整棵目录端掉（含盘符根目录保护）
+    drive_root = os.path.normcase(os.path.splitdrive(wp_abs)[0] + os.sep)
+    can_rmtree = (owned and wp_abs != drive_root
+                  and not any(p.startswith(wp_abs + os.sep)
+                              for p in protected_abs))
+
+    if can_rmtree:
+        try:
+            shutil.rmtree(workpath, ignore_errors=True)
+            log(f'[清理] 已删除构建临时目录: {workpath}')
+        except Exception as exc:
+            log(f'[警告] 清理临时目录失败: {exc}')
         return
 
-    try:
-        shutil.rmtree(workpath, ignore_errors=True)
-        log(f'[清理] 已删除构建临时目录: {workpath}')
-    except Exception as exc:
-        log(f'[警告] 清理临时目录失败: {exc}')
+    removed = []
+    # 没有构建前快照时宁可不删，也不能猜哪些目录是用户的
+    if product_name and before_entries is not None:
+        for cand in (os.path.join(workpath, product_name),
+                     os.path.join(workpath, product_name + '.spec')):
+            top = os.path.relpath(cand, workpath).split(os.sep)[0]
+            cand_abs = os.path.normcase(os.path.abspath(cand))
+            if top in before_entries or cand_abs in protected_abs:
+                continue
+            if cand_abs == wp_abs or not cand_abs.startswith(wp_abs + os.sep):
+                continue
+            try:
+                if os.path.islink(cand):
+                    continue
+                if os.path.isdir(cand):
+                    shutil.rmtree(cand, ignore_errors=True)
+                    if not os.path.exists(cand):
+                        removed.append(cand)
+                elif os.path.isfile(cand):
+                    os.remove(cand)
+                    removed.append(cand)
+            except OSError:
+                pass
+    if removed:
+        log('[清理] 已删除本次构建的中间文件: '
+            + ', '.join(os.path.basename(p) for p in removed))
+    else:
+        log(f'[清理] 保留你指定的构建目录: {workpath}')
 
 
 # ══════════════════════════════════════════════════════════════
@@ -3029,6 +3101,7 @@ class PackerApp:
 
         try:
             os.makedirs(distpath, exist_ok=True)
+            dist_before = _snapshot_products(distpath)
         except OSError as exc:
             self._log(f'[错误] 输出目录建不了 {distpath}: {exc}')
             self._hide_progress()
@@ -3057,6 +3130,7 @@ class PackerApp:
                 work_root(), f'spec_{int(time.time())}')
             if not _mk(tmp):
                 return
+            work_before = _dir_entries(tmp)
             cmd = [py, '-m', 'PyInstaller', '--noconfirm',
                    '--distpath', distpath, '--workpath', tmp]
             if self.clean_var.get():
@@ -3070,6 +3144,7 @@ class PackerApp:
                 work_root(), f"{name}_{int(time.time())}")
             if not _mk(tmp):
                 return
+            work_before = _dir_entries(tmp)
             self._build_workpath = tmp
 
             datas = []
@@ -3161,6 +3236,8 @@ class PackerApp:
             'workpath': tmp if not self.keep_temp_var.get() else '',
             # 这个目录是我们自己生成的, 还是用户在「高级」页指定的
             'workpath_owned': not bool(self.workpath_var.get().strip()),
+            'workpath_before': work_before,
+            'dist_before': dist_before,
             'started': build_started,
             'uac_admin': self.uac_admin_var.get(),
             'test_run': self.test_run_var.get(),
@@ -3391,7 +3468,8 @@ class PackerApp:
 
         def _cleanup():
             cleanup_temp(meta.get('workpath'), self._queue_log,
-                         meta.get('workpath_owned', True), meta.get('name', ''))
+                         meta.get('workpath_owned', True), meta.get('name', ''),
+                         meta.get('workpath_before'), (meta.get('entry'),))
 
         if cancelled:
             self._log('  已 取 消')
@@ -3403,7 +3481,8 @@ class PackerApp:
         if success:
             target = locate_product(meta.get('distpath', ''), meta.get('name', ''),
                                     meta.get('onefile', True),
-                                    meta.get('started', 0))
+                                    meta.get('started', 0),
+                                    meta.get('dist_before'))
             if not target:
                 success = False
                 err = f"打包返回成功但输出目录里找不到 exe: {meta.get('distpath')}"
